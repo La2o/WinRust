@@ -10,6 +10,8 @@ mod search;
 mod session;
 mod shell;
 mod sid;
+mod stage;
+mod stage_dir;
 mod sweep;
 mod taskmgr;
 mod tools;
@@ -123,11 +125,18 @@ pub(crate) fn disk_payload() -> Option<PathBuf> {
     d.ends_with(r"target\release").then(|| d.join(r"..\..\payload")).filter(|p| p.is_dir())
 }
 
-/// Unpacks the `need`ed bundled plugins, runs `f` on them, deletes them. The folder is under Program Files (admin-only writable),
-/// not %TEMP%: a user-level process must not be able to swap an exe that is about to be installed as a SYSTEM task.
+/// Unpacks the `need`ed bundled plugins, runs `f` on them, deletes them. The folder is under
+/// `%ProgramFiles%\WinRust` (admin-only writable), not %TEMP% and not the Program Files root: a user-level
+/// process must not be able to swap an exe that is about to be installed as a SYSTEM task, and creating a
+/// folder at the root needs create rights on the root itself, which debloat/AME tweaks and security
+/// software often deny or mangle while the existing WinRust folder stays writable (#3657).
 pub(crate) fn with_payload<T>(need: &[&str], f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
-    let d = program_files().join(format!("plugin-launcher-tmp-{}", std::process::id()));
-    fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    let home = i18n::install::home();
+    let home_existed = fs::symlink_metadata(&home).is_ok();
+    fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
+    stage::require_plain(&home)?;
+    stage::sweep_staging(&home, &program_files());
+    let d = stage::fresh_dir(&home)?;
     let disk = disk_payload();
     let unpack = |n: &&str| -> Result<(), String> {
         let bytes = PAYLOAD.iter().find(|(m, _)| m == n).ok_or(tf!("нет {n} в сборке", "{n} is missing from the build", ar: "{n} مفقود من الإصدار", ja: "{n} がビルドに含まれていません", pt: "{n} não está na compilação", zh: "构建中缺少 {n}", es: "falta {n} en la compilación", de: "{n} fehlt im Build", fr: "{n} est absent de la compilation", tr: "Derlemede {n} eksik", tw: "組建中缺少 {n}", uk: "{n} відсутній у збірці", pl: "w kompilacji brakuje {n}"))?.1;
@@ -141,7 +150,8 @@ pub(crate) fn with_payload<T>(need: &[&str], f: impl FnOnce(&Path) -> Result<T, 
         .map_err(|e| tf!("распаковка {n}: {e}", "unpacking {n}: {e}", ar: "فك ضغط {n}: {e}", ja: "{n} を展開中: {e}", pt: "descompactando {n}: {e}", zh: "正在解压 {n}：{e}", es: "desempaquetando {n}: {e}", de: "Entpacken von {n}: {e}", fr: "décompression de {n} : {e}", tr: "çıkarılıyor {n}: {e}", tw: "正在解壓縮 {n}：{e}", uk: "розпакування {n}: {e}", pl: "rozpakowywanie {n}: {e}"))
     };
     let r = need.iter().try_for_each(unpack).and_then(|_| f(&d));
-    let _ = fs::remove_dir_all(&d);
+    stage::discard(&d);
+    stage::discard_new_home(&home, home_existed);
     r
 }
 
@@ -157,10 +167,19 @@ pub(crate) fn checkpoint() -> Result<(), String> {
     rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| Err("Checkpoint-Computer: > 120 s".into()))
 }
 
+pub(crate) fn not_admin_msg() -> &'static str {
+    t!("Нет прав администратора: запустите от имени администратора", "Not an administrator: run the installer as administrator", ar: "لست مسؤولًا: شغّل المثبّت كمسؤول", ja: "管理者ではありません: 管理者として実行してください", pt: "Sem direitos de administrador: execute como administrador", zh: "没有管理员权限：请以管理员身份运行", es: "Sin permisos de administrador: ejecuta el instalador como administrador", de: "Kein Administrator: Starten Sie das Setup als Administrator", fr: "Vous n’êtes pas administrateur : relancez l’installeur en tant qu’administrateur", tr: "Yönetici izni yok: kurucuyu yönetici olarak aç", tw: "沒有系統管理員權限：請以系統管理員身分執行安裝程式", ko: "관리자 권한이 없습니다. 설치 프로그램을 관리자 권한으로 실행하세요.", uk: "Немає прав адміністратора: запустіть від імені адміністратора", pl: "Brak uprawnień administratora: uruchom instalator jako administrator")
+}
+
+pub(crate) fn require_admin() -> Result<(), String> {
+    if winrust_common::proc::elevated() { Ok(()) } else { Err(not_admin_msg().into()) }
+}
+
 // Shared by the window and the command line, so both do exactly the same thing.
 pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
     let p = &PLUGINS[i];
     let (inst, uninst) = p.actions.ok_or(t!("установка недоступна", "installation is not available", ar: "التثبيت غير متوفر", ja: "インストールは利用できません", pt: "a instalação não está disponível", zh: "安装不可用", es: "la instalación no está disponible", de: "Installation nicht verfügbar", fr: "l’installation n’est pas disponible", tr: "yükleme maalesef mevcut değil", tw: "安裝功能無法使用", uk: "установлення недоступне", pl: "instalacja jest niedostępna"))?;
+    require_admin()?;
     init().inspect_err(|e| log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ar: "{}: خطأ {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", es: "{}: ERROR {e}", de: "{}: FEHLER {e}", fr: "{} : ERREUR {e}", tr: "{}: HATA {e}", tw: "{}：錯誤 {e}", uk: "{}: ПОМИЛКА {e}", pl: "{}: BŁĄD {e}", p.name)))?; // before anything is written: no user, no install
     let was = (p.installed)(); // already installed = an update: a failure must not remove the working copy
     WARN.lock().unwrap().clear();
@@ -191,6 +210,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
 pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     let p = &PLUGINS[i];
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ar: "إلغاء التثبيت غير متوفر", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用", es: "la desinstalación no está disponible", de: "Deinstallation nicht verfügbar", fr: "la désinstallation n’est pas disponible", tr: "gerikaldırma'n mümkün değil", tw: "解除安裝功能無法使用", uk: "видалення недоступне", pl: "odinstalowanie jest niedostępne"))?;
+    require_admin()?;
     WARN.lock().unwrap().clear();
     init_soft();
     uninst().inspect_err(|e| log(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ar: "{}: خطأ في إلغاء التثبيت {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", es: "{}: ERROR al desinstalar {e}", de: "{}: FEHLER bei der Deinstallation {e}", fr: "{} : ERREUR de désinstallation {e}", tr: "{}: kaldırma HATASI {e}", tw: "{}：解除安裝錯誤 {e}", uk: "{}: ПОМИЛКА видалення {e}", pl: "{}: BŁĄD odinstalowywania {e}", p.name)))?;
@@ -209,9 +229,11 @@ fn starts_at_logon(name: &str, exe: &Path, args: &str) -> bool {
 pub(crate) fn leftovers(name: &str) -> bool {
     match name {
         "rust-search" => program_files().join(r"WinRust\journal\rust-search.txt").is_file(),
-        "topbar" | "wiztree" | "photoview" | "rust-settings" | "rust-shortcuts" | "rust-explorer-app" | "wintools" | "purge" => {
+        "rust-explorer" => rx_leftovers(),
+        "rtaskmgr-win32" => tm_leftovers(),
+        "topbar" | "wiztree" | "photoview" | "rust-settings" | "rust-shortcuts" | "rust-explorer-app" | "wintools" | "debloat" | "purge" => {
             tool_files(name).is_ok_and(|files| !files.is_empty()) || tool_link(name).is_some() || match name {
-                "topbar" => ["topbar", "reshell"].iter().any(|n| {
+                "topbar" => program_files().join(r"WinRust\journal\topbar.txt").is_file() || ["topbar", "reshell"].iter().any(|n| {
                     let exe = bar_dir().join(format!("{n}.exe"));
                     starts_at_logon(n, &exe, "") || crate::task::launches(n, &exe)
                 }),
@@ -251,19 +273,44 @@ fn sweep(what: Settings) {
     }
     fail(winrust_common::launch::as_user(|| sweep::delete(&d, &sweep::settings(&d))));
     for key in [r"HKCU\Software\WinRust", r"HKCU\Software\rs-shell"] {
-        let _ = reg_del_tree(key);
+        soft(key, reg_del_tree(key));
     }
     let shared = program_data().join("WinRust");
     soft(&shared.display().to_string(), sweep::remove(&shared).map_err(|e| e.to_string()));
 }
 
-pub(crate) fn rollback(settings: Settings) -> Result<String, String> {
+pub(crate) fn rollback(settings: Settings) -> Result<String, String> { rollback_with(settings, |_, _| {}) }
+
+pub(crate) fn rollback_with(settings: Settings, mut on_result: impl FnMut(usize, Result<(), &str>)) -> Result<String, String> {
+    require_admin()?;
     WARN.lock().unwrap().clear();
     init_soft();
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
-    let errs: Vec<String> = PLUGINS.iter().rev().filter(|p| (p.installed)() || leftovers(p.name)).filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name)))).collect();
+    let mut errs = Vec::new();
+    let mut failed_removals: Vec<&'static str> = Vec::new();
+    for (i, p) in PLUGINS.iter().enumerate().rev() {
+        if !((p.installed)() || leftovers(p.name)) { continue; }
+        let Some((_, uninst)) = p.actions else { continue };
+        if let Some(dep) = blocked_by_failed_removal(p.name, &failed_removals) {
+            let e = format!("skipped because {dep} failed to uninstall");
+            log(&format!("{}: {e}", p.name));
+            on_result(i, Err(&e));
+            errs.push(format!("{}: {e}", p.name));
+            failed_removals.push(p.name);
+            continue;
+        }
+        match uninst() {
+            Ok(()) => on_result(i, Ok(())),
+            Err(e) => {
+                log(&format!("{}: {e}", p.name));
+                on_result(i, Err(&e));
+                errs.push(format!("{}: {e}", p.name));
+                failed_removals.push(p.name);
+            }
+        }
+    }
     updater_sync(); // nothing left: the update task and the installer copy go too
-    if errs.is_empty() && !PLUGINS.iter().any(|p| (p.installed)()) {
+    if errs.is_empty() && !PLUGINS.iter().any(|p| (p.installed)() || leftovers(p.name)) {
         sweep(settings);
     }
     let warnings = WARN.lock().unwrap().join(" | ");
